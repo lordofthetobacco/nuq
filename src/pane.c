@@ -64,7 +64,8 @@ static int pane_owned(const char *entry)
     static const char *const names[] = {"TMUX=",  "TMUX_PANE=", "TERM=",  "TERM_PROGRAM=",
                                         "TERM_PROGRAM_VERSION=", "SHLVL=", "PWD=", "OLDPWD=",
                                         "_=",     "COLUMNS=",   "LINES=", "NUQ_AGENT=",
-                                        "NUQ_DIR=", "NUQ_TOKEN=", NULL};
+                                        "NUQ_DIR=", "NUQ_TOKEN=", "NUQ_ENV=",
+                                        "NUQ_APPROVAL_WAIT=", NULL};
 #ifdef _WIN32
     /* psmux describes the pane in PSMUX_SESSION, PSMUX_TARGET_SESSION and
      * friends. Variable names are case-insensitive on Windows. */
@@ -138,6 +139,15 @@ int cmd_pane(nq_ctx *c, int argc, char **argv)
     load_env(envfile);
     nq_setenv("NUQ_DIR", c->p.dir);
     nq_setenv("NUQ_AGENT", name);
+    /* Whatever the agent runs acts on this environment's grid. */
+    if (*c->p.env)
+        nq_setenv("NUQ_ENV", c->p.env);
+    else
+        nq_unsetenv("NUQ_ENV");
+    /* How long this agent's permission requests wait for the main agent. */
+    char wait[16];
+    snprintf(wait, sizeof wait, "%d", cli_approval_wait());
+    nq_setenv("NUQ_APPROVAL_WAIT", wait);
     char token[48];
     snprintf(token, sizeof token, "%lx.%llx", (long)getpid(), (unsigned long long)now_ms());
     nq_setenv("NUQ_TOKEN", token);

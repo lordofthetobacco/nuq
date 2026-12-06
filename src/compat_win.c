@@ -777,3 +777,17 @@ void nq_console_init(void)
      * "C" locale's decimal point. */
     setlocale(LC_CTYPE, ".UTF-8");
 }
+
+int nq_list_dir(const char *path, void (*fn)(const char *name, void *arg), void *arg)
+{
+    char pattern[PATH_MAX + 4];
+    snprintf(pattern, sizeof pattern, "%s/*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do {
+        if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) fn(fd.cFileName, arg);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return 0;
+}

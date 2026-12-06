@@ -53,6 +53,7 @@ typedef struct {
     size_t n_files;
     char *last_tool;     /* broker-only: last tool the agent ran, and when */
     uint64_t last_ts;
+    char *transcript;    /* broker-only: the agent's own session transcript file */
 
     /* Broker-only, never journaled: pane label and in-flight wake. */
     int label_dirty;
@@ -95,7 +96,8 @@ int st_token_ok(const nq_agent *a, const char *token);
 void st_unregister(nq_store *s, const char *name);
 int st_sub(nq_store *s, const char *name, const char *topic, int on);
 
-/* kind: "dm" (to = "a,b"), "all", "topic" (to = topic) or "work".
+/* kind: "dm" (to = "a,b"), "all", "topic" (to = topic), "work", or "ask"
+ * (a permission request; addressed like "dm").
  * Returns the new message id, or 0 with err filled in. */
 uint64_t st_post(nq_store *s, const char *kind, const char *from, const char *to, const char *body,
                  uint64_t reply_to, char *err, size_t errlen);

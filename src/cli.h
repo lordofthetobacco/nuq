@@ -44,6 +44,10 @@ int cmd_tail(nq_ctx *c, int argc, char **argv);
 int cmd_work(nq_ctx *c, int argc, char **argv);
 int cmd_kill(nq_ctx *c, int argc, char **argv);
 int cmd_attach(nq_ctx *c, int argc, char **argv);
+int cmd_approve(nq_ctx *c, int argc, char **argv);
+int cmd_deny(nq_ctx *c, int argc, char **argv);
+int cmd_asks(nq_ctx *c, int argc, char **argv);
+int cmd_transcript(nq_ctx *c, int argc, char **argv);
 
 /* Event kinds, for colouring. */
 enum { EV_DM, EV_ALL, EV_TOPIC, EV_WORK, EV_STATE, EV_GRID, EV_EDIT };
@@ -53,6 +57,16 @@ cJSON *cli_fmt_event(const char *frame, sb_t *out, int *kind);
 
 /* dash.c */
 int cmd_dash(nq_ctx *c, int argc, char **argv);
+
+/* env.c */
+int cmd_env(nq_ctx *c, int argc, char **argv);
+
+/* A value from ${XDG_CONFIG_HOME:-~/.config}/nuq/config ("key = value"), or
+ * NULL. The last line that sets the key wins. Caller frees. */
+char *cli_config(const char *key);
+/* Seconds a permission request waits for the main agent: `approvals.wait`
+ * from the config (default 120; 0 turns the forwarding off). */
+int cli_approval_wait(void);
 
 /* extras.c */
 int cmd_doctor(nq_ctx *c, int argc, char **argv);

@@ -83,7 +83,7 @@ static void split_words(const char *s, av_t *out, av_t *owned)
  *
  * This is where flags belong that would otherwise live in a shell alias:
  * nuq starts agents without a shell, so aliases are not seen. */
-static void config_args(const char *kind, av_t *out, av_t *owned)
+static FILE *config_open(void)
 {
     char path[PATH_MAX];
     const char *base = getenv("XDG_CONFIG_HOME"), *home = nq_home();
@@ -92,8 +92,28 @@ static void config_args(const char *kind, av_t *out, av_t *owned)
     else if (home && *home)
         snprintf(path, sizeof path, "%s/.config/nuq/config", home);
     else
-        return;
-    FILE *f = fopen(path, "r");
+        return NULL;
+    return fopen(path, "r");
+}
+
+/* The value of a "key = value" line if its key is `key`, else NULL. Cuts the
+ * line's end off in place. */
+static char *config_value(char *line, const char *key)
+{
+    char *p = line + strspn(line, " \t");
+    if (*p == '#' || *p == '\n' || !*p) return NULL;
+    p[strcspn(p, "\r\n")] = '\0';
+    char *eq = strchr(p, '=');
+    if (!eq) return NULL;
+    char *end = eq;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if ((size_t)(end - p) != strlen(key) || strncmp(p, key, strlen(key))) return NULL;
+    return eq + 1;
+}
+
+static void config_args(const char *kind, av_t *out, av_t *owned)
+{
+    FILE *f = config_open();
     if (!f) return;
 
     char key[64];
@@ -101,18 +121,41 @@ static void config_args(const char *kind, av_t *out, av_t *owned)
     char *line = NULL;
     size_t cap = 0;
     while (getline(&line, &cap, f) > 0) {
-        char *p = line + strspn(line, " \t");
-        if (*p == '#' || *p == '\n' || !*p) continue;
-        p[strcspn(p, "\r\n")] = '\0';
-        char *eq = strchr(p, '=');
-        if (!eq) continue;
-        char *end = eq;
-        while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
-        if ((size_t)(end - p) != strlen(key) || strncmp(p, key, strlen(key))) continue;
-        split_words(eq + 1, out, owned);
+        const char *value = config_value(line, key);
+        if (value) split_words(value, out, owned);
     }
     free(line);
     fclose(f);
+}
+
+char *cli_config(const char *key)
+{
+    FILE *f = config_open();
+    if (!f) return NULL;
+    char *line = NULL, *found = NULL;
+    size_t cap = 0;
+    while (getline(&line, &cap, f) > 0) {
+        char *value = config_value(line, key);
+        if (!value) continue;
+        value += strspn(value, " \t");
+        size_t n = strlen(value);
+        while (n > 0 && (value[n - 1] == ' ' || value[n - 1] == '\t')) value[--n] = '\0';
+        free(found);
+        found = xstrdup(value);
+    }
+    free(line);
+    fclose(f);
+    return found;
+}
+
+int cli_approval_wait(void)
+{
+    char *v = cli_config("approvals.wait");
+    if (!v) return 120;
+    int n = !strcmp(v, "off") || !strcmp(v, "no") || !strcmp(v, "false") ? 0 : atoi(v);
+    free(v);
+    /* Both agents give a hook ten minutes at most. */
+    return n < 0 ? 0 : n > 540 ? 540 : n;
 }
 
 #ifdef _WIN32
@@ -208,9 +251,7 @@ int cmd_launch(nq_ctx *c, const nq_launch_opts *o, int argc, char **argv)
 
     /* What runs in the pane: nuq's own wrapper, which starts the agent. */
     av_t cmd = {0};
-    av_add(&cmd, self);
-    av_add(&cmd, "-C");
-    av_add(&cmd, c->p.dir);
+    paths_self_args(&c->p, self, &cmd);
     av_add(&cmd, "_pane");
     av_add(&cmd, name);
     av_add(&cmd, kind);
@@ -243,7 +284,7 @@ int cmd_launch(nq_ctx *c, const nq_launch_opts *o, int argc, char **argv)
         av_add(&a, "-n");
         av_add(&a, "grid");
         av_add(&a, "-c");
-        av_add(&a, c->p.dir);
+        av_add(&a, c->p.work);
         /* Size the detached session like the terminal that will attach. */
 #ifdef _WIN32
         if (nq_term_size(&tc, &tr) == 0 && tc > 0 && tr > 0) {
@@ -307,7 +348,7 @@ int cmd_launch(nq_ctx *c, const nq_launch_opts *o, int argc, char **argv)
                 av_add(&a, "-t");
                 av_add(&a, last[0] ? last : w);
                 av_add(&a, "-c");
-                av_add(&a, c->p.dir);
+                av_add(&a, c->p.work);
                 av_add(&a, "-P");
                 av_add(&a, "-F");
                 av_add(&a, "#{pane_id}");
@@ -330,7 +371,7 @@ int cmd_launch(nq_ctx *c, const nq_launch_opts *o, int argc, char **argv)
             av_add(&a, "-n");
             av_add(&a, "grid");
             av_add(&a, "-c");
-            av_add(&a, c->p.dir);
+            av_add(&a, c->p.work);
             av_add(&a, "-P");
             av_add(&a, "-F");
             av_add(&a, "#{pane_id}");
@@ -365,12 +406,16 @@ int cmd_launch(nq_ctx *c, const nq_launch_opts *o, int argc, char **argv)
         add_psq(&hook, self);
         sb_adds(&hook, " -C ");
         add_psq(&hook, c->p.dir);
+        sb_adds(&hook, " -e ");
+        add_psq(&hook, *c->p.env ? c->p.env : "default");
         sb_adds(&hook, " _layout\"");
 #else
         sb_adds(&hook, "run-shell -b \"");
         sb_add_shq(&hook, self);
         sb_adds(&hook, " -C ");
         sb_add_shq(&hook, c->p.dir);
+        sb_adds(&hook, " -e ");
+        sb_add_shq(&hook, *c->p.env ? c->p.env : "default");
         sb_adds(&hook, " _layout\"");
 #endif
         tmux(NULL, NULL, "set-hook", "-t", target, "window-resized", hook.p, NULL);
@@ -391,7 +436,11 @@ int cmd_launch(nq_ctx *c, const nq_launch_opts *o, int argc, char **argv)
     }
     layout_now(c, fresh ? pane : NULL);
 
-    printf("%s started in pane %s of tmux session %s\n", name, pane, c->p.session);
+    if (*c->p.env)
+        printf("%s started in pane %s of tmux session %s (environment %s)\n", name, pane, c->p.session,
+               c->p.env);
+    else
+        printf("%s started in pane %s of tmux session %s\n", name, pane, c->p.session);
     fflush(stdout);
     tmux_grid_keys(c->p.session);
     if (o->detach || !isatty(STDOUT_FILENO) || !isatty(STDIN_FILENO)) return 0;
@@ -402,6 +451,6 @@ int cmd_launch(nq_ctx *c, const nq_launch_opts *o, int argc, char **argv)
     /* Everyone else gets the nuq UI rather than raw tmux: agents are
      * reached with :takeover and left again with F12 or Ctrl-q. */
     int rc = cmd_dash(c, 0, NULL);
-    printf("agents keep running; reopen the UI with: nuq\n");
+    printf("agents keep running; reopen the UI with: nuq%s%s\n", *c->p.env ? " -e " : "", c->p.env);
     return rc;
 }

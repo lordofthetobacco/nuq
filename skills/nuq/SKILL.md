@@ -68,9 +68,11 @@ codex-1   codex   busy     #7    1     %1    review
 
 - `idle` / `busy`: waiting for input, or in the middle of a turn. Mail sent to
   a busy agent is delivered at its next tool call or when its turn ends.
-- `blocked`: the agent is showing a permission prompt that only a person can
-  answer in its pane. Tell the user; nothing you send will get through until
-  they do.
+- `blocked`: the agent needs permission for a tool call. Either its request
+  is waiting for the main agent (`nuq asks` lists those; see "Permission
+  requests" below), or it is showing a prompt that only a person can answer
+  in its pane. In the second case tell the user; nothing you send will get
+  through until they do.
 - `starting`, or `-`: no state reported (yet). Agents without hooks stay `-`.
 - A row with PANE `-` is a person or a script, not an agent.
 
@@ -81,24 +83,103 @@ codex-1   codex   busy     #7    1     %1    review
 ```sh
 nuq -d claude                           # becomes claude-1, claude-2, ...
 nuq -d -n reviewer claude               # choose the name
-nuq -d codex --sandbox workspace-write  # arguments after the agent go to the agent
+nuq -d codex --search                   # arguments after the agent go to the agent
 nuq -d pi                               # Pi; becomes pi-1
 nuq -d agent                            # Cursor's CLI; becomes cursor-1
 nuq -d devin                            # Devin; becomes devin-1
 nuq -d --sub review,build codex         # subscribe it to topics from the start
 ```
 
+- Always start other agents with nuq. Whenever you need another agent (a
+  helper, a reviewer, a parallel worker), run `nuq -d <agent>`. Do not use
+  your own subagent, task or background-agent tools, and do not launch an
+  agent CLI directly: an agent started any other way is outside the grid,
+  where the user and the other agents cannot see, message or steer it.
 - Use `-d` when you start agents yourself. The user watches and steers the
   grid from the nuq UI, which they open by running `nuq` in their own
   terminal (`:takeover NAME` shows an agent, F12 comes back); say so.
-- Start Codex with `--sandbox workspace-write`. In a stricter mode its sandbox
-  blocks nuq, and it has to ask a person before every message it sends.
+- nuq starts Codex without its command sandbox and without approval prompts,
+  so its tools (and `nuq send`) work. Pass `--sandbox` yourself only if the
+  user asks for a sandboxed Codex.
 - A new agent needs a few seconds to come up. You do not have to wait: mail
   sent early is kept and delivered once the agent is ready.
 - The first agent started is the main one: it keeps the left half of the
   grid, and the rest stack on the right.
 - `nuq kill NAME` stops one agent. `nuq nuke` stops the whole grid,
   including agents the user started, so ask before running it.
+
+## Permission requests (main agent)
+
+The first agent in a grid is its main agent. If that is you, the other
+agents' permission requests come to you: when Claude Code or Codex in another
+pane needs permission for a tool call, you get a message of `kind="ask"` and
+that agent waits (two minutes by default) instead of prompting a person.
+
+```
+<nuq id="57" from="codex-1" kind="ask">
+codex-1 asks permission to use Bash:
+rm -rf build
+</nuq>
+```
+
+```sh
+nuq approve 57                      # the call goes ahead
+nuq deny 57 -m 'do not delete build/, only build/tmp'   # refused, with the reason
+nuq asks                            # what is waiting
+```
+
+- Answer promptly: the agent is stopped until you do.
+- Approve what the work that agent was given calls for. Refuse what is
+  destructive, irreversible or outside it, and say why, so the agent can
+  take another route.
+- If you cannot judge a request, do not guess. Leave it: after the wait it
+  becomes an ordinary prompt in that agent's pane, for the user. Tell the
+  user it is there.
+- `no longer waiting` means it timed out or the user answered it in the
+  pane. Nothing more to do.
+- Only the main agent and people can answer. Your own permission prompts go
+  to the user as always.
+
+## Seeing what another agent is doing
+
+```sh
+nuq transcript codex-1          # the last 20 things it said and ran
+nuq transcript codex-1 -n 5     # fewer
+nuq transcript codex-1 --path   # the transcript file itself, to read or grep
+```
+
+This reads the agent's session transcript (Claude Code and Codex report
+where it is). For other agents it prints what is on their pane right now.
+Use it to check progress instead of asking the agent, which costs it a turn.
+
+## Environments: a separate grid for separate work
+
+A directory can hold more than one grid. Each named environment has its own
+agents, queue and tmux session, and its agents do not see this grid's
+messages. Use one when the user wants agents on an unrelated task that
+should not mix with the agents already here.
+
+```sh
+nuq -e docs -d claude                    # start claude-1 in environment "docs" (created on first use)
+nuq -e docs send @claude-1 -- 'Rewrite docs/install.md for the new flags.'
+nuq -e docs ls                           # any command takes -e NAME
+nuq env                                  # all environments of this directory
+nuq env new fix-auth --worktree          # give one its own git worktree and branch first,
+nuq -e fix-auth -d codex                 #   so its agents do not edit the same checkout
+```
+
+- Without `-e`, commands act on the grid you are in. `-e default` is the
+  directory's unnamed grid.
+- Agents in different environments that share the directory still share its
+  files. For work that touches the same files, create the environment with
+  `--worktree`.
+- Mail does not cross environments by itself. To talk to an agent in another
+  one, name it: `nuq -e docs send @claude-1 -- '...'`; it answers the same
+  way if you tell it which environment you are in.
+- The user opens an environment's UI with `nuq -e NAME`, or `:env NAME` in
+  the UI.
+- `nuq env rm NAME` stops that environment's agents and deletes its queue.
+  Ask before running it.
 
 ## Sending
 
@@ -224,9 +305,10 @@ queue by itself.
 
 | Message | Meaning |
 |---|---|
-| `no grid is running for DIR` | Start an agent here, or you are in the wrong directory (`-C DIR`). |
+| `no grid is running for DIR` | Start an agent here, or you are in the wrong directory (`-C DIR`) or environment (`-e NAME`; `nuq env` lists them). |
 | `no agent named 'x'; known: ...` | Use one of the listed names. |
-| `the broker did not answer` | You are probably inside a command sandbox that blocks local sockets (Codex outside `workspace-write`). Ask the user to approve the command or restart that agent with `--sandbox workspace-write`. |
+| `the broker did not answer` | You are probably inside a command sandbox that blocks local sockets (a Codex the user started with a stricter `--sandbox`). Ask the user to approve the command or restart that agent without the sandbox flag. |
+| `request #N is for X (the main agent) or a person to answer` | Only the main agent decides permission requests. |
 | `you still hold task #N` | Finish it with `nuq done N` or `nuq fail N` first. |
 
 `nuq doctor` prints the tmux version, the broker's state and the path of its log.

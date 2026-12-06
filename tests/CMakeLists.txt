@@ -74,7 +74,7 @@ foreach(shell ${NQ_SHELLS})
   if(NOT NQ_SHELL_${shell})
     continue()
   endif()
-  foreach(script bus grid hooks)
+  foreach(script bus grid hooks multi)
     add_test(NAME ${script}-${shell}
       COMMAND ${NQ_SHELL_${shell}} ${CMAKE_CURRENT_SOURCE_DIR}/${script}.sh)
     set_tests_properties(${script}-${shell} PROPERTIES

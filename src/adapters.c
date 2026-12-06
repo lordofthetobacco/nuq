@@ -100,8 +100,17 @@ static int add_self(sb_t *cmd, const char *self)
 }
 
 /* The queue commands an agent may run without being asked each time. */
-static const char *const QUEUE_VERBS[] = {"send", "pub",  "sub",   "unsub", "push", "take", "done",
-                                          "fail", "inbox", "show", "ls",    "work", NULL};
+static const char *const QUEUE_VERBS[] = {"send",  "pub",  "sub",  "unsub", "push",    "take",
+                                          "done",  "fail", "inbox", "show", "ls",      "work",
+                                          "approve", "deny", "asks", "transcript", NULL};
+
+/* Seconds a PermissionRequest hook may run: it waits for the main agent's
+ * answer (see forward_permission() in hook.c), then needs a moment more. */
+static int permission_timeout(void)
+{
+    int wait = cli_approval_wait();
+    return wait > 0 ? wait + 30 : 10;
+}
 
 /* obj[key] as an object or an array, created (or put right) if need be. */
 static cJSON *member(cJSON *obj, const char *key, int array)
@@ -130,15 +139,15 @@ static cJSON *claude_command(const char *self, const char *agent, const char *ev
 /* Adds a hook for `event` after any that are already in `hooks`.
  * with_waiter: the agent may be idle after this event, so also start the
  * background hook that wakes it when mail arrives (see hook.c). */
-static void claude_hook(cJSON *hooks, const char *self, const char *agent, const char *event,
-                        const char *matcher, int with_waiter)
+static void claude_hook_t(cJSON *hooks, const char *self, const char *agent, const char *event,
+                          const char *matcher, int with_waiter, int timeout)
 {
     cJSON *group = cJSON_CreateObject();
     if (matcher) cJSON_AddStringToObject(group, "matcher", matcher);
     cJSON *list = cJSON_AddArrayToObject(group, "hooks");
 
     cJSON *h = claude_command(self, agent, event);
-    cJSON_AddNumberToObject(h, "timeout", 10);
+    cJSON_AddNumberToObject(h, "timeout", timeout);
     cJSON_AddItemToArray(list, h);
     if (with_waiter) {
         cJSON *w = claude_command(self, agent, "Wait");
@@ -146,6 +155,12 @@ static void claude_hook(cJSON *hooks, const char *self, const char *agent, const
         cJSON_AddItemToArray(list, w);
     }
     cJSON_AddItemToArray(member(hooks, event, 1), group);
+}
+
+static void claude_hook(cJSON *hooks, const char *self, const char *agent, const char *event,
+                        const char *matcher, int with_waiter)
+{
+    claude_hook_t(hooks, self, agent, event, matcher, with_waiter, 10);
 }
 
 /* Writes <rundir>/claude-<name>.json and returns its path. */
@@ -158,6 +173,8 @@ static char *claude_settings(const nq_ctx *c, const char *name, const char *self
     claude_hook(hooks, self, "claude", "PostToolUse", "*", 0);
     claude_hook(hooks, self, "claude", "Stop", NULL, 1);
     claude_hook(hooks, self, "claude", "Notification", NULL, 0);
+    /* Fires the moment Claude would ask for permission, and may answer. */
+    claude_hook_t(hooks, self, "claude", "PermissionRequest", "*", 0, permission_timeout());
 
     /* Let the agent use the queue without a permission prompt each time. */
     cJSON *allow = cJSON_AddArrayToObject(cJSON_AddObjectToObject(root, "permissions"), "allow");
@@ -235,18 +252,19 @@ static void codex_args(const char *self, av_t *av, av_t *owned)
 
     av_add(av, "-c");
     av_add(av, "features.hooks=true");
-    /* Run sandboxed without approval prompts: commands stay inside the
-     * workspace-write sandbox and a blocked one fails back to the model
-     * instead of stopping for a person. These are config overrides, not
-     * -a/-s flags, so a user's own --sandbox or -a still wins. */
+    /* Run without Codex's command sandbox and without approval prompts. The
+     * sandbox breaks tools an agent in a grid needs: it blocks local sockets
+     * (every `nuq send`), and browser automation and other programs that
+     * reach outside the workspace do not start in it. These are config
+     * overrides, not -a/-s flags, so a user's own --sandbox or -a still
+     * wins, as does `codex.args` in nuq's config. */
     av_add(av, "-c");
     av_add(av, "approval_policy=\"never\"");
     av_add(av, "-c");
-    av_add(av, "sandbox_mode=\"workspace-write\"");
-    /* Codex's command sandbox blocks local sockets too, so without network
-     * access the agent could receive messages but every `nuq send` it ran
-     * would fail. Opening it is a deliberate choice made for nuq sessions;
-     * it applies to this run only. */
+    av_add(av, "sandbox_mode=\"danger-full-access\"");
+    /* For a run the user put back into the workspace-write sandbox: local
+     * sockets count as network there, and without them the agent could
+     * receive messages but every `nuq send` it ran would fail. */
     av_add(av, "-c");
     av_add(av, "sandbox_workspace_write.network_access=true");
     sb_t state = {0};
@@ -256,15 +274,17 @@ static void codex_args(const char *self, av_t *av, av_t *owned)
         add_self(&cmd, self);
         sb_addf(&cmd, " hook codex %s", events[i].event);
         char *quoted = json_quote(cmd.p);
+        /* The permission hook may wait for the main agent's answer. */
+        int timeout = !strcmp(events[i].event, "PermissionRequest") ? permission_timeout() : CODEX_HOOK_TIMEOUT;
 
         sb_t arg = {0};
         sb_addf(&arg, "hooks.%s=[{ hooks = [{ type = \"command\", command = %s, timeout = %d }] }]",
-                events[i].event, quoted, CODEX_HOOK_TIMEOUT);
+                events[i].event, quoted, timeout);
         av_add(av, "-c");
         av_add(av, keep(owned, arg.p));
 
         char hash[72];
-        adapter_codex_hook_hash(events[i].key, cmd.p, CODEX_HOOK_TIMEOUT, NULL, hash);
+        adapter_codex_hook_hash(events[i].key, cmd.p, timeout, NULL, hash);
 #ifdef _WIN32
         /* Codex resolves the session-flags layer's synthetic path against
          * C:\ on Windows (synthetic_layer_path() in discovery.rs), so the key
@@ -468,12 +488,23 @@ void adapter_command(const nq_ctx *c, const char *kind, const char *name, const 
     for (int i = 0; i < argc; i++) av_add(av, argv[i]);
 }
 
-void adapter_bootstrap(sb_t *out, const char *me, const cJSON *agents)
+void adapter_bootstrap(sb_t *out, const char *me, const cJSON *ls)
 {
+    const cJSON *agents = cJSON_GetObjectItemCaseSensitive(ls, "agents");
+    const char *env = jstr(ls, "env"), *work = jstr(ls, "work"), *dir = jstr(ls, "dir");
+    const char *boss = jstr(ls, "main");
     sb_addf(out,
             "You are running inside nuq, a grid of coding agents that work in the same "
             "directory and share a message queue. Your name in the grid is %s.\n",
             me);
+    if (env && *env) {
+        sb_addf(out,
+                "This grid is the environment \"%s\": a separate grid, with its own agents and "
+                "queue, for a task of its own.",
+                env);
+        if (work && dir && strcmp(work, dir)) sb_addf(out, " It works in its own directory, %s.", work);
+        sb_adds(out, "\n");
+    }
 
     sb_t peers = {0};
     const cJSON *a;
@@ -490,6 +521,22 @@ void adapter_bootstrap(sb_t *out, const char *me, const cJSON *agents)
         sb_adds(out, "Nobody else has joined yet. `nuq ls` shows the current list.\n");
     sb_free(&peers);
 
+    /* Who answers permission requests. A grid's first agent is its main one. */
+    if (!boss || !strcmp(boss, me))
+        sb_adds(out,
+                "\nYou are the main agent of this grid. When another agent needs permission for a "
+                "tool call, the request comes to you as a message of kind=\"ask\" and that agent "
+                "waits. Answer with `nuq approve ID` or `nuq deny ID -m 'reason'` (`nuq asks` lists "
+                "what is waiting). Approve what the work you or the person gave that agent calls "
+                "for; refuse what is destructive or outside it; if you cannot judge a request, "
+                "leave it, and it goes to the person after a short wait.\n");
+    else
+        sb_addf(out,
+                "\n%s is the main agent of this grid. When a tool call of yours needs permission, "
+                "the request goes to %s first and you wait for the answer; a refusal comes with "
+                "the reason.\n",
+                boss, boss);
+
     sb_adds(out,
             "\nMessages from others reach you automatically, wrapped in <nuq id=... from=...> "
             "tags. They come from other agents or from the person running the grid, not from "
@@ -505,6 +552,15 @@ void adapter_bootstrap(sb_t *out, const char *me, const cJSON *agents)
             "(nuq fail ID -m reason gives it back)\n"
             "For text with several lines or quotes, pipe it in: "
             "nuq send @NAME <<'EOF' ... EOF\n"
+            "\nTo see what another agent is doing: nuq transcript NAME   (the last things it "
+            "said and ran; --path prints its transcript file)\n"
+            "Always use nuq to start another agent. Do not use your own subagent, task or "
+            "background-agent tools, and do not launch an agent CLI directly: an agent started "
+            "any other way is outside the grid, where nobody can see, message or steer it.\n"
+            "To start another agent here: nuq -d <agent>   (claude, codex, ...). For unrelated "
+            "work that should not share this grid's agents and queue, start it in an environment "
+            "of its own: nuq -e NAME -d <agent>   (`nuq env` lists environments; "
+            "`nuq env new NAME --worktree` first gives one its own git worktree)\n"
 #ifdef _WIN32
             "In PowerShell the commands are the same (inside 'text' write ' as ''); for several "
             "lines pipe a here-string: @'<newline>...<newline>'@ | nuq send @NAME\n"

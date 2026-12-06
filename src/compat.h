@@ -125,6 +125,9 @@ const char *nq_home(void);
 const char *nq_user(void);
 /* mkdir(2); mode ignored on Windows. */
 int nq_mkdir(const char *path, int mode);
+/* Calls fn with the name of every entry of a directory except "." and "..".
+ * 0, or -1 if the directory cannot be read. */
+int nq_list_dir(const char *path, void (*fn)(const char *name, void *arg), void *arg);
 /* Atomically replaces `to` (which may exist) with `from`. */
 int nq_rename_replace(const char *from, const char *to);
 int nq_setenv(const char *key, const char *value);
