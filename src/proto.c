@@ -44,6 +44,13 @@ void proto_fmt_msg(sb_t *out, const cJSON *msg, size_t max_body)
                 "finished run: nuq done %llu -m 'one-line result' (to give it back: "
                 "nuq fail %llu -m 'reason')",
                 id, id, id);
+    } else if (!strcmp(kind, "ask")) {
+        sb_addf(out,
+                "\nRequest #%llu waits for your decision: %s is stopped until you answer. To allow "
+                "it run: nuq approve %llu   To refuse it run: nuq deny %llu -m 'reason'. Allow what "
+                "the work that agent was given calls for; if you cannot judge it, do nothing and it "
+                "goes to the person at that agent's pane.",
+                id, from, id, id);
     }
 }
 

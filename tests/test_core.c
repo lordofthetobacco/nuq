@@ -342,14 +342,23 @@ static void test_paths(const char *dir)
 {
     nq_paths a, b;
     char err[256];
-    CHECK(paths_init(&a, dir, err, sizeof err) == 0);
-    CHECK(paths_init(&b, "/", err, sizeof err) == 0);
+    CHECK(paths_init(&a, dir, "", err, sizeof err) == 0);
+    CHECK(paths_init(&b, "/", "", err, sizeof err) == 0);
     CHECK(strlen(a.grid) == 8 && strcmp(a.grid, b.grid));
     CHECK(!strncmp(a.rpc_url, "ipc://", 6));
     /* Unix socket paths are limited to about 104 bytes. */
     CHECK(strlen(a.ev_url) - 6 < 104);
     CHECK(!strncmp(a.session, "nq-", 3) && !strchr(a.session, '.') && !strchr(a.session, ':'));
-    CHECK(paths_init(&b, "/no/such/dir", err, sizeof err) < 0);
+    CHECK(paths_init(&b, "/no/such/dir", "", err, sizeof err) < 0);
+    /* A named environment is another grid of the same directory. */
+    CHECK(paths_init(&b, dir, "side.task", err, sizeof err) == 0);
+    CHECK(!strcmp(a.dir, b.dir) && !strcmp(b.env, "side.task") && !strcmp(b.work, b.dir));
+    CHECK(strcmp(a.grid, b.grid) && strcmp(a.rpc_url, b.rpc_url) && strcmp(a.session, b.session));
+    CHECK(strcmp(a.journal, b.journal) && !strncmp(b.statedir, a.envroot, strlen(a.envroot)));
+    CHECK(strlen(b.ev_url) - 6 < 104 && !strchr(b.session, '.') && !strchr(b.session, ':'));
+    CHECK(paths_init(&b, dir, "default", err, sizeof err) == 0 && !strcmp(a.grid, b.grid) && !*b.env);
+    CHECK(paths_init(&b, dir, "no/slash", err, sizeof err) < 0);
+    CHECK(paths_init(&b, dir, "..", err, sizeof err) < 0);
 #ifdef _WIN32
     /* The broker's addresses are named pipes: one flat name, no path. */
     CHECK(!strpbrk(a.rpc_url + 6, "/\\:") && !strpbrk(a.ev_url + 6, "/\\:"));
@@ -362,7 +371,7 @@ static void test_paths(const char *dir)
         if (*q == '/') *q = '\\';
         else if (*q >= 'A' && *q <= 'Z') *q = (char)(*q - 'A' + 'a');
     }
-    CHECK(paths_init(&b, alt, err, sizeof err) == 0);
+    CHECK(paths_init(&b, alt, "", err, sizeof err) == 0);
     CHECK(!strcmp(a.grid, b.grid) && !strcmp(a.dir, b.dir) && !strcmp(a.rpc_url, b.rpc_url));
     /* The stored form: absolute, forward slashes, upper-case drive. */
     CHECK(a.dir[0] >= 'A' && a.dir[0] <= 'Z' && a.dir[1] == ':' && a.dir[2] == '/' && !strchr(a.dir, '\\'));

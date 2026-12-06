@@ -16,7 +16,7 @@ static const char USAGE[] =
     "                   live dashboard; :takeover N shows an agent, F12 or Ctrl-q comes back\n"
     "  nuq dash --once  the same, printed once as text\n"
     "\n"
-    "Start agents (one grid per directory):\n"
+    "Start agents (one grid per directory and environment):\n"
     "  nuq [-n NAME] [--sub TOPICS] <agent> [args...]   e.g. nuq claude, nuq codex, nuq pi,\n"
     "                                                   nuq agent (Cursor), nuq devin\n"
     "  nuq run [--] <command> [args...]                 same, for a command named like a subcommand\n"
@@ -29,6 +29,7 @@ static const char USAGE[] =
     "  nuq send @NAME[,@NAME...]|@all [-r ID] [--] TEXT   direct or broadcast\n"
     "  nuq pub TOPIC [--] TEXT        to a topic      nuq sub|unsub TOPIC\n"
     "  nuq push [--] TEXT             queue a task    nuq take | done ID [-m NOTE] | fail ID\n"
+    "  nuq approve ID | deny ID [-m REASON]   answer an agent's permission request (nuq asks lists them)\n"
     "  nuq inbox [--peek]             read your messages\n"
     "  nuq listen [-t SECONDS]        wait for the next message\n"
     "  nuq show ID                    one message in full\n"
@@ -39,10 +40,18 @@ static const char USAGE[] =
     "  nuq work       open tasks (--all: every)  nuq attach    raw tmux (F12 leaves)\n"
     "  nuq kill NAME  stop one agent             nuq nuke      stop the whole grid\n"
     "  nuq up         start only the broker      nuq doctor    check the installation\n"
+    "  nuq transcript NAME [-n N]   what an agent said and did last (--path: its transcript file)\n"
     "  nuq completion bash|zsh                   nuq version\n"
     "  nuq skills install   give your agents the nuq skill (nuq skills: where it is installed)\n"
     "\n"
+    "Environments (a second grid in the same directory, for agents on another task):\n"
+    "  nuq -e NAME <agent> [args...]   start an agent in environment NAME, creating it\n"
+    "  nuq -e NAME [command]           the UI, or any command above, for that environment\n"
+    "  nuq env                         list them     nuq env rm NAME   stop one and forget it\n"
+    "  nuq env new NAME [--worktree [BRANCH] | --dir PATH]   give one a directory of its own\n"
+    "\n"
     "  -C DIR           act on the grid of DIR instead of the current directory\n"
+    "  -e NAME          act on environment NAME ($NUQ_ENV; 'default' is the unnamed one)\n"
     "\n"
     "Default arguments per agent go in ~/.config/nuq/config, one per line:\n"
     "  claude.args = --model opus\n";
@@ -59,18 +68,22 @@ static const struct {
     {"listen", cmd_listen}, {"ls", cmd_ls},         {"tail", cmd_tail},   {"work", cmd_work},
     {"kill", cmd_kill},     {"attach", cmd_attach}, {"_pane", cmd_pane},  {"hook", cmd_hook},
     {"doctor", cmd_doctor}, {"completion", cmd_completion}, {"skills", cmd_skills}, {"_layout", cmd_layout}, {"dash", cmd_dash},
+    {"env", cmd_env},       {"approve", cmd_approve}, {"deny", cmd_deny}, {"asks", cmd_asks},
+    {"transcript", cmd_transcript},
 };
 
 int main(int argc, char **argv)
 {
     nq_console_init();
-    const char *dir = NULL;
+    const char *dir = NULL, *env = NULL;
     nq_launch_opts opts = {0};
     int i = 1;
     for (; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-C") && i + 1 < argc)
             dir = argv[++i];
+        else if ((!strcmp(a, "-e") || !strcmp(a, "--env")) && i + 1 < argc)
+            env = argv[++i];
         else if ((!strcmp(a, "-n") || !strcmp(a, "--name")) && i + 1 < argc)
             opts.name = argv[++i];
         else if (!strcmp(a, "--sub") && i + 1 < argc)
@@ -111,7 +124,7 @@ int main(int argc, char **argv)
     nq_ctx ctx;
     char err[512];
     int is_hook = !strcmp(cmd, "hook");
-    if (paths_init(&ctx.p, dir, err, sizeof err) < 0) {
+    if (paths_init(&ctx.p, dir, env, err, sizeof err) < 0) {
         if (is_hook) return 0; /* a hook must never fail its agent */
         die("%s", err);
     }

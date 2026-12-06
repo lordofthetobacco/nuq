@@ -108,6 +108,7 @@ add_library(nuq_core STATIC
   src/pane.c
   src/hook.c
   src/cli.c
+  src/env.c
   src/extras.c
   src/dash.c
 )

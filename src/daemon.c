@@ -34,9 +34,28 @@
 /* How long a newly started agent with no state signal is left alone. */
 #define STARTUP_GRACE_MS 5000
 
+/* How long after its hook last checked in a permission request can still be
+ * answered. The hook checks in every couple of seconds; when it stops (the
+ * person answered at the pane, or the agent went away) the request is over. */
+#define ASK_GRACE_MS 8000
+
+enum { ASK_PENDING, ASK_ALLOW, ASK_DENY, ASK_GONE };
+
+/* A permission request an agent's hook is waiting on. Lives in memory only:
+ * after a broker restart the hook finds it gone and the agent asks the
+ * person instead. */
+typedef struct {
+    uint64_t id;       /* the "ask" message that carried it to the approver */
+    char *from, *to, *note, *by;
+    int decision;
+    uint64_t deadline, seen;
+} nq_ask;
+
 typedef struct {
     const nq_paths *p;
     nq_store st;
+    nq_ask *asks;
+    size_t n_asks;
     int rep, pub;
     int stop;
     int kill_session;    /* `nuq nuke`: take the tmux session with us */
@@ -224,6 +243,170 @@ static cJSON *do_finish(daemon_t *d, const cJSON *q, int ok)
     return reply_ok();
 }
 
+/* ---- permission requests ------------------------------------------------ */
+
+static nq_ask *ask_find(daemon_t *d, uint64_t id)
+{
+    for (size_t i = 0; i < d->n_asks; i++)
+        if (d->asks[i].id == id) return &d->asks[i];
+    return NULL;
+}
+
+/* Still waiting for an answer? */
+static int ask_open(const nq_ask *k, uint64_t now)
+{
+    return k->decision == ASK_PENDING && now < k->deadline && now < k->seen + ASK_GRACE_MS;
+}
+
+static void ask_drop(daemon_t *d, size_t i)
+{
+    nq_ask *k = &d->asks[i];
+    free(k->from);
+    free(k->to);
+    free(k->note);
+    free(k->by);
+    d->asks[i] = d->asks[--d->n_asks];
+}
+
+/* Forget requests nobody is waiting on any more. */
+static void ask_sweep(daemon_t *d, uint64_t now)
+{
+    for (size_t i = d->n_asks; i-- > 0;) {
+        const nq_ask *k = &d->asks[i];
+        if (now > k->seen + 60000 || !st_find(&d->st, k->from)) ask_drop(d, i);
+    }
+}
+
+/* An agent's hook: its agent wants to do something that needs permission.
+ * The request goes to the main agent as a message; the hook then waits. An
+ * id of 0 in the reply means there is nobody to ask but the person. */
+static cJSON *do_ask(daemon_t *d, const cJSON *q)
+{
+    char err[512] = "";
+    const char *name = jstr(q, "name"), *tool = jstr(q, "tool"), *detail = jstr(q, "detail");
+    nq_agent *a = st_find(&d->st, name);
+    if (!a) return reply_err("no agent named '%s'", name ? name : "");
+    if (!st_token_ok(a, jstr(q, "token"))) return reply_err("stale agent instance");
+    double wait = jnum(q, "wait", 0);
+    const nq_agent *m = st_main_agent(&d->st);
+    cJSON *r = reply_ok();
+    /* The main agent answers to the person. So does everyone when the main
+     * agent has no way of being told (no hooks, no --inject). */
+    if (!m || m == a || m->mode == MODE_PULL || wait <= 0) {
+        cJSON_AddNumberToObject(r, "id", 0);
+        return r;
+    }
+    sb_t body = {0};
+    sb_addf(&body, "%s asks permission to use %s", a->name, tool && *tool ? tool : "a tool");
+    if (detail && *detail) sb_addf(&body, ":\n%s", detail);
+    sanitize_text(body.p);
+    uint64_t id = st_post(&d->st, "ask", a->name, m->name, body.p, 0, err, sizeof err);
+    sb_free(&body);
+    if (!id) {
+        cJSON_Delete(r);
+        return reply_err("%s", err);
+    }
+    announce(d, st_msg(&d->st, id));
+
+    uint64_t now = now_ms();
+    ask_sweep(d, now);
+    d->asks = xrealloc(d->asks, (d->n_asks + 1) * sizeof *d->asks);
+    nq_ask *k = &d->asks[d->n_asks++];
+    memset(k, 0, sizeof *k);
+    k->id = id;
+    k->from = xstrdup(a->name);
+    k->to = xstrdup(m->name);
+    k->seen = now;
+    k->deadline = now + (uint64_t)(wait * 1000);
+    /* Blocked: the dashboard shows it, and nothing is pasted at the agent. */
+    set_state(d, a, ST_BLOCKED);
+    cJSON_AddNumberToObject(r, "id", (double)id);
+    cJSON_AddStringToObject(r, "to", m->name);
+    return r;
+}
+
+/* The waiting hook checking in: has the request been answered? "cancel"
+ * withdraws it (the hook gave up and the person is asked instead). */
+static cJSON *do_ask_poll(daemon_t *d, const cJSON *q)
+{
+    const char *name = jstr(q, "name");
+    nq_ask *k = ask_find(d, (uint64_t)jnum(q, "id", 0));
+    cJSON *r = reply_ok();
+    uint64_t now = now_ms();
+    if (!k || !name || strcmp(k->from, name) || k->decision == ASK_GONE) {
+        cJSON_AddStringToObject(r, "decision", "gone");
+        return r;
+    }
+    if (k->decision == ASK_PENDING && (jbool(q, "cancel") || now >= k->deadline)) {
+        k->decision = ASK_GONE;
+        cJSON_AddStringToObject(r, "decision", "gone");
+        return r;
+    }
+    k->seen = now;
+    cJSON_AddStringToObject(r, "decision",
+                            k->decision == ASK_ALLOW ? "allow" : k->decision == ASK_DENY ? "deny" : "pending");
+    if (k->note) cJSON_AddStringToObject(r, "note", k->note);
+    if (k->by) cJSON_AddStringToObject(r, "by", k->by);
+    return r;
+}
+
+/* `nuq approve ID` / `nuq deny ID`: the main agent, or a person, answers. */
+static cJSON *do_answer(daemon_t *d, const cJSON *q, int allow)
+{
+    char err[512] = "";
+    const char *name = jstr(q, "name"), *note = jstr(q, "note");
+    uint64_t id = (uint64_t)jnum(q, "id", 0), now = now_ms();
+    const nq_agent *who = mailbox(d, name, err, sizeof err);
+    if (!who) return reply_err("%s", err);
+    nq_ask *k = ask_find(d, id);
+    if (!k) return reply_err("#%llu is not a permission request that is waiting", (unsigned long long)id);
+    if (strcmp(who->kind, "cli") && strcmp(who->name, k->to))
+        return reply_err("request #%llu is for %s (the main agent) or a person to answer",
+                         (unsigned long long)id, k->to);
+    if (k->decision == ASK_ALLOW || k->decision == ASK_DENY)
+        return reply_err("request #%llu was already %s by %s", (unsigned long long)id,
+                         k->decision == ASK_ALLOW ? "approved" : "refused", k->by ? k->by : "?");
+    if (!ask_open(k, now)) {
+        k->decision = ASK_GONE;
+        return reply_err("request #%llu is no longer waiting: it timed out or was answered at %s's pane",
+                         (unsigned long long)id, k->from);
+    }
+    k->decision = allow ? ASK_ALLOW : ASK_DENY;
+    k->by = xstrdup(who->name);
+    if (note && *note) {
+        k->note = xstrdup(note);
+        sanitize_text(k->note);
+    }
+    /* Wake the waiting hook. */
+    char prefix[64];
+    snprintf(prefix, sizeof prefix, "ap/%s ", k->from);
+    publish(d, prefix, cJSON_CreateNumber((double)id));
+    event(d, allow ? "allow" : "deny", who->name, id, k->from);
+    cJSON *r = reply_ok();
+    cJSON_AddStringToObject(r, "from", k->from);
+    return r;
+}
+
+/* Requests that are waiting right now. */
+static cJSON *ask_list(daemon_t *d)
+{
+    cJSON *arr = cJSON_CreateArray();
+    uint64_t now = now_ms();
+    for (size_t i = 0; i < d->n_asks; i++) {
+        const nq_ask *k = &d->asks[i];
+        const nq_msg *m = st_msg(&d->st, k->id);
+        if (!ask_open(k, now) || !m) continue;
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "id", (double)k->id);
+        cJSON_AddStringToObject(o, "from", k->from);
+        cJSON_AddStringToObject(o, "to", k->to);
+        cJSON_AddStringToObject(o, "body", m->body);
+        cJSON_AddNumberToObject(o, "left", (double)((k->deadline - now) / 1000));
+        cJSON_AddItemToArray(arr, o);
+    }
+    return arr;
+}
+
 static cJSON *do_ls(daemon_t *d);
 
 /* realpath() for a path that may not exist (yet, or any more): resolves
@@ -282,19 +465,19 @@ static void record_activity(daemon_t *d, nq_agent *a, const cJSON *q)
         const char *file = jstr(e, "file");
         double added = jnum(e, "added", 0), removed = jnum(e, "removed", 0);
         if (!file || added < 0 || removed < 0) continue;
-        /* Paths inside the grid directory are shown relative to it, as git
+        /* Paths inside the agents' directory are shown relative to it, as git
          * shows them. Resolve symlinks first (/tmp is /private/tmp on
          * macOS); a deleted file is resolved through its directory. */
         char real[PATH_MAX];
         resolve_path(file, real, sizeof real);
         file = real;
-        size_t dl = strlen(d->p->dir);
+        size_t dl = strlen(d->p->work);
 #ifdef _WIN32
         /* Paths are case-insensitive; a file that does not exist yet keeps
          * the case the hook gave it. */
-        if (!_strnicmp(file, d->p->dir, dl) && file[dl] == '/') file += dl + 1;
+        if (!_strnicmp(file, d->p->work, dl) && file[dl] == '/') file += dl + 1;
 #else
-        if (!strncmp(file, d->p->dir, dl) && file[dl] == '/') file += dl + 1;
+        if (!strncmp(file, d->p->work, dl) && file[dl] == '/') file += dl + 1;
 #endif
         st_edit(&d->st, a->name, file, (uint64_t)added, (uint64_t)removed);
         cJSON *ev = cJSON_CreateObject();
@@ -401,6 +584,7 @@ static cJSON *do_ls(daemon_t *d)
         cJSON_AddStringToObject(o, "state", st_state_name(a->state));
         cJSON_AddStringToObject(o, "mode", st_mode_name(a->mode));
         if (a->pane) cJSON_AddStringToObject(o, "pane", a->pane);
+        if (a->transcript) cJSON_AddStringToObject(o, "transcript", a->transcript);
         cJSON_AddNumberToObject(o, "inbox", (double)a->n_inbox);
         cJSON *subs = cJSON_AddArrayToObject(o, "subs");
         for (size_t j = 0; j < a->n_subs; j++) cJSON_AddItemToArray(subs, cJSON_CreateString(a->subs[j]));
@@ -411,7 +595,10 @@ static cJSON *do_ls(daemon_t *d)
     cJSON_AddNumberToObject(r, "queued", (double)st_count_work(&d->st, W_QUEUED));
     cJSON_AddNumberToObject(r, "claimed", (double)st_count_work(&d->st, W_CLAIMED));
     cJSON_AddStringToObject(r, "dir", d->p->dir);
+    cJSON_AddStringToObject(r, "env", d->p->env);
+    cJSON_AddStringToObject(r, "work", d->p->work);
     cJSON_AddStringToObject(r, "session", d->p->session);
+    cJSON_AddItemToObject(r, "asks", ask_list(d));
     const nq_agent *m = st_main_agent(&d->st);
     if (m) {
         cJSON_AddStringToObject(r, "main", m->name);
@@ -432,6 +619,7 @@ static cJSON *handle(daemon_t *d, const cJSON *q)
         cJSON_AddNumberToObject(r, "pid", (double)getpid());
         cJSON_AddStringToObject(r, "version", NQ_VERSION);
         cJSON_AddStringToObject(r, "dir", d->p->dir);
+        cJSON_AddStringToObject(r, "env", d->p->env);
         return r;
     }
 
@@ -506,11 +694,21 @@ static cJSON *handle(daemon_t *d, const cJSON *q)
         /* A waiter is a background hook that will wake the agent itself, so
          * nothing needs typing into the pane while it keeps checking in. */
         if (jbool(q, "waiter")) a->waiter_until = now_ms() + WAITER_GRACE_MS;
+        const char *transcript = jstr(q, "transcript");
+        if (transcript && *transcript && (!a->transcript || strcmp(a->transcript, transcript))) {
+            free(a->transcript);
+            a->transcript = xstrdup(transcript);
+        }
         record_activity(d, a, q);
         cJSON_AddNumberToObject(r, "left", (double)a->n_inbox);
         cJSON_AddStringToObject(r, "state", st_state_name(a->state));
         return r;
     }
+
+    if (!strcmp(op, "ask")) return do_ask(d, q);
+    if (!strcmp(op, "ask_poll")) return do_ask_poll(d, q);
+    if (!strcmp(op, "approve")) return do_answer(d, q, 1);
+    if (!strcmp(op, "deny")) return do_answer(d, q, 0);
 
     if (!strcmp(op, "send")) return do_post(d, "dm", q);
     if (!strcmp(op, "pub")) return do_post(d, "topic", q);
@@ -796,14 +994,23 @@ int daemon_ensure(const nq_paths *p, char *err, size_t errlen)
         return -1;
     }
 #ifdef _WIN32
-    const char *argv[] = {self, "-C", p->dir, "daemon", NULL};
-    if (nq_spawn_detached(argv, p->logfile) < 0) {
+    av_t av = {0};
+    paths_self_args(p, self, &av);
+    av_add(&av, "daemon");
+    int started = nq_spawn_detached(av.v, p->logfile);
+    av_free(&av);
+    if (started < 0) {
         snprintf(err, errlen, "cannot start the broker (%s)", self);
         return -1;
     }
 #else
+    /* Built before the fork: the child may only make async-signal-safe calls. */
+    av_t av = {0};
+    paths_self_args(p, "nuq", &av);
+    av_add(&av, "daemon");
     pid_t pid = fork();
     if (pid < 0) {
+        av_free(&av);
         snprintf(err, errlen, "fork: %s", strerror(errno));
         return -1;
     }
@@ -821,9 +1028,10 @@ int daemon_ensure(const nq_paths *p, char *err, size_t errlen)
             dup2(log, 2);
         }
         for (int fd = 3; fd < 256; fd++) close(fd);
-        execl(self, "nuq", "-C", p->dir, "daemon", (char *)NULL);
+        execv(self, (char *const *)av.v);
         _exit(127);
     }
+    av_free(&av);
     int st;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
 #endif
@@ -916,8 +1124,8 @@ int cmd_daemon(const nq_paths *p)
     if (rcvfd < 0) die("NNG gave no receive descriptor: %s", bus_error());
 #endif
 
-    nq_log("broker %s up for %s (pid %d, %d journal records, %zu messages)", NQ_VERSION, p->dir,
-           (int)getpid(), replayed, d.st.n_msgs);
+    nq_log("broker %s up for %s%s%s (pid %d, %d journal records, %zu messages)", NQ_VERSION, p->dir,
+           *p->env ? ", environment " : "", p->env, (int)getpid(), replayed, d.st.n_msgs);
 
     /* Agents still registered from a previous broker are checked against the
      * panes that exist now. If none survived, this is a fresh grid and the
@@ -975,6 +1183,8 @@ int cmd_daemon(const nq_paths *p)
         }
     }
     nq_log("broker stopping%s", g_signal ? " (signal)" : "");
+    while (d.n_asks) ask_drop(&d, 0);
+    free(d.asks);
 
     /* NNG has no linger: give the last reply a moment to leave. */
     sleep_ms(150);

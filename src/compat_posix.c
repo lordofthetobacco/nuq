@@ -2,6 +2,7 @@
  * always used on macOS and Linux. */
 #include "util.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -169,4 +170,15 @@ int nq_term_size(int *cols, int *rows)
 
 void nq_console_init(void)
 {
+}
+
+int nq_list_dir(const char *path, void (*fn)(const char *name, void *arg), void *arg)
+{
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    struct dirent *e;
+    while ((e = readdir(dir)))
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) fn(e->d_name, arg);
+    closedir(dir);
+    return 0;
 }

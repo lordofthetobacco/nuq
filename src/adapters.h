@@ -21,8 +21,8 @@ void adapter_command(const nq_ctx *c, const char *kind, const char *name, const 
                      const char *agent_path, int argc, char **argv, av_t *av, av_t *owned);
 
 /* The text that tells an agent where it is and how to use the queue.
- * `agents` is the "agents" array of an `ls` reply (may be NULL). */
-void adapter_bootstrap(sb_t *out, const char *me, const cJSON *agents);
+ * `ls` is an `ls` reply (may be NULL). */
+void adapter_bootstrap(sb_t *out, const char *me, const cJSON *ls);
 
 /* The trust hash Codex expects for a command hook, as "sha256:<hex>".
  * key is the event in snake case ("post_tool_use"); matcher may be NULL.

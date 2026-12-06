@@ -77,6 +77,7 @@ void st_free(nq_store *s)
         for (size_t j = 0; j < a->n_files; j++) free(a->files[j].path);
         free(a->files);
         free(a->last_tool);
+        free(a->transcript);
         free(a->inj_marker);
         free(a->inj_pre);
         free(a->inj_last);
@@ -194,6 +195,7 @@ static void apply(nq_store *s, const cJSON *r)
         a->inj_phase = 0;
         set_str(&a->pane, NULL);
         set_str(&a->token, NULL);
+        set_str(&a->transcript, NULL);
         a->waiter_until = 0;
         free_subs(a);
         for (size_t i = 0; i < s->n_msgs; i++) {
@@ -449,7 +451,7 @@ uint64_t st_post(nq_store *s, const char *kind, const char *from, const char *to
 
     cJSON *rcpt = cJSON_CreateArray();
     sb_t norm = {0};
-    if (!strcmp(kind, "dm")) {
+    if (!strcmp(kind, "dm") || !strcmp(kind, "ask")) {
         char *copy = xstrdup(to), *save = NULL;
         for (char *tok = strtok_r(copy, ", ", &save); tok; tok = strtok_r(NULL, ", ", &save)) {
             if (*tok == '@') tok++;

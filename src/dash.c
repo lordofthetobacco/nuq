@@ -1,6 +1,8 @@
 /* `nuq` with no arguments (or `nuq dash`): a live view of the grid.
  *
- *   header      directory, agents, work queue, git totals
+ *   header      the nuq mark, directory, work queue, git totals. The mark is
+ *               drawn in once at startup; it stays in a tall terminal and
+ *               gives way to the word "nuq" in a short one
  *   main        agent roster, the full width
  *   bottom      changed files (git's view next to what each agent edited),
  *               or a shell in the grid's directory
@@ -17,6 +19,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <time.h>
 #include <wchar.h>
@@ -30,6 +33,7 @@
 #include "bus.h"
 #include "cli.h"
 #include "daemon.h"
+#include "nuq-logo.h"
 #include "proto.h"
 #include "tmux.h"
 #include "util.h"
@@ -38,6 +42,14 @@
 #define DASH_MIN_HEIGHT 10
 #define DASH_MIN_WIDTH 32
 #define FLASH_MS 1800
+#define LOGO_MS 900         /* the startup animation of the mark */
+#define LOGO_HOLD_MS 700    /* a short terminal shows the finished mark this long */
+#define LOGO_FRAME_MS 40
+#define LOGO_EDGE 3         /* columns of the bright edge that draws it */
+#define LOGO_GAP 3          /* columns between the mark and the header text */
+#define LOGO_TEXT_MIN 28    /* header text columns the mark has to leave */
+#define LOGO_MIN_HEIGHT 16  /* shorter terminals never show the mark */
+#define LOGO_KEEP_HEIGHT 30 /* shorter terminals show it at startup only */
 #define EDGE_MAX 128
 
 enum { C_IDLE = 1, C_BUSY, C_BLOCKED, C_ACCENT, C_TOPIC, C_SEP, C_DYN };
@@ -105,11 +117,14 @@ typedef struct {
         uint64_t ts;
     } edges[EDGE_MAX];
     uint64_t animate_until;
+    uint64_t logo_t0;  /* when the first frame was drawn: the mark animates from here */
     int sel, top;
     int help, help_top;
     char status[256];
     uint64_t status_until;
     uint64_t t_stats, t_git, t_panes;
+    double ask_seen;   /* newest permission request already announced */
+    char next_env[40]; /* :env NAME: the environment to reopen the UI in */
 } dash_t;
 
 /* ---- data --------------------------------------------------------------- */
@@ -242,13 +257,13 @@ static void fetch_git(dash_t *d)
     cJSON_Delete(d->git);
     d->git = cJSON_CreateArray();
     d->git_add = d->git_del = 0;
-    const char *probe[] = {"git", "-C", d->c->p.dir, "rev-parse", "--is-inside-work-tree", NULL};
+    const char *probe[] = {"git", "-C", d->c->p.work, "rev-parse", "--is-inside-work-tree", NULL};
     sb_t out = {0};
     d->is_git = run_cmd(probe, NULL, 0, &out, 0) == 0;
     sb_free(&out);
     if (!d->is_git) return;
-    const char *withhead[] = {"git", "-C", d->c->p.dir, "diff", "--numstat", "--relative", "HEAD", NULL};
-    const char *nohead[] = {"git", "-C", d->c->p.dir, "diff", "--numstat", "--relative", NULL};
+    const char *withhead[] = {"git", "-C", d->c->p.work, "diff", "--numstat", "--relative", "HEAD", NULL};
+    const char *nohead[] = {"git", "-C", d->c->p.work, "diff", "--numstat", "--relative", NULL};
     if (run_cmd(withhead, NULL, 0, &out, 0) != 0) {
         sb_free(&out);
         run_cmd(nohead, NULL, 0, &out, 0);
@@ -421,7 +436,8 @@ static int print_once(dash_t *d)
 {
     fetch_stats(d);
     if (!d->stats) {
-        printf("no grid is running for %s\n", d->c->p.dir);
+        printf("no grid is running for %s%s%s\n", d->c->p.dir, *d->c->p.env ? ", environment " : "",
+               d->c->p.env);
         return 1;
     }
     fetch_git(d);
@@ -434,6 +450,14 @@ static int print_once(dash_t *d)
         if (jstr(a, "pane")) n++;
     }
     printf("nuq grid %s\n", d->c->p.dir);
+    if (*d->c->p.env) printf("environment %s   directory %s\n", d->c->p.env, d->c->p.work);
+    const cJSON *ask;
+    cJSON_ArrayForEach(ask, cJSON_GetObjectItemCaseSensitive(d->stats, "asks"))
+    {
+        const char *body = jstr(ask, "body");
+        printf("waiting for permission: #%.0f %.*s\n", jnum(ask, "id", 0),
+               (int)(body ? strcspn(body, "\n") : 0), body ? body : "");
+    }
     printf("agents %d   queue %.0f queued, %.0f in progress", n, jnum(d->stats, "queued", 0),
            jnum(d->stats, "claimed", 0));
     if (d->is_git) printf("   git +%ld -%ld in %d files", d->git_add, d->git_del, cJSON_GetArraySize(d->git));
@@ -659,6 +683,65 @@ static void section(int y, int x, int w, const char *label, int focused)
 {
     rule(y, x, w, focused ? focus_attr() : sep_attr());
     putf(y, x + 2, w - 4, focused ? focus_attr() | A_REVERSE : A_BOLD, focused ? "[%s]" : " %s ", label);
+}
+
+/* ---- the mark ----------------------------------------------------------- */
+
+static int logo_rows(void) { return (int)(sizeof nuq_logo / sizeof *nuq_logo); }
+
+static int logo_cols(void)
+{
+    int cols = 0;
+    for (int r = 0; r < logo_rows(); r++) {
+        int len = (int)strlen(nuq_logo[r]);
+        if (len > cols) cols = len;
+    }
+    return cols;
+}
+
+/* Whether the mark is in the top left corner at time t, with the header text
+ * beside it. A tall terminal keeps it. A shorter one has it while it is drawn
+ * in and for a moment after, then gets its rows back: the header is three
+ * rows again and names nuq in a word. A terminal too small for the mark and
+ * the text never shows it. */
+static int logo_shown(const dash_t *d, int h, int w, uint64_t t)
+{
+    if (d->help || h < LOGO_MIN_HEIGHT || w < 1 + logo_cols() + LOGO_GAP + LOGO_TEXT_MIN) return 0;
+    return h >= LOGO_KEEP_HEIGHT || t < d->logo_t0 + LOGO_MS + LOGO_HOLD_MS;
+}
+
+/* Whether the mark is being drawn in at time t. */
+static int logo_animating(const dash_t *d, uint64_t t)
+{
+    return d->logo_t0 && t < d->logo_t0 + LOGO_MS && logo_shown(d, LINES, COLS, t);
+}
+
+/* Whether a frame drawn at time t is out of date because of the mark: it was
+ * still being drawn in, or a short terminal has yet to drop it. */
+static int logo_pending(const dash_t *d, uint64_t t)
+{
+    return d->logo_t0 && t < d->logo_t0 + LOGO_MS + LOGO_HOLD_MS && logo_shown(d, LINES, COLS, t);
+}
+
+/* For LOGO_MS after the first frame the mark is drawn in from the left, along
+ * its slant, behind a bright edge. From then on it is complete. */
+static void draw_logo(const dash_t *d, int y, int x, uint64_t now)
+{
+    int rows = logo_rows();
+    uint64_t t = now - d->logo_t0;
+    int span = logo_cols() + rows + LOGO_EDGE;
+    int front = t >= LOGO_MS ? INT_MAX : (int)(t * (uint64_t)span / LOGO_MS);
+    dattr done = has_colors() ? COLOR_PAIR(C_ACCENT) | A_BOLD : A_BOLD;
+    dattr edge = has_colors() ? A_BOLD : A_NORMAL;
+    for (int r = 0; r < rows && y + r < LINES; r++) {
+        for (int c = 0; nuq_logo[r][c] && x + c < COLS; c++) {
+            int at = c + r; /* cells of one slanted stroke share c + r */
+            if (nuq_logo[r][c] == ' ' || at > front) continue;
+            attrset(front - at < LOGO_EDGE ? edge : done);
+            mvaddch(y + r, x + c, (unsigned char)nuq_logo[r][c]);
+        }
+    }
+    attrset(A_NORMAL);
 }
 
 static uint64_t age(const cJSON *a, const char *key, uint64_t now)
@@ -1394,11 +1477,26 @@ static const char *term_pane(dash_t *d, int w, int h)
         snprintf(ws, sizeof ws, "%d", w);
         snprintf(hs, sizeof hs, "%d", h);
         sb_t out = {0};
-        if (tmux_has_session(name))
+        if (tmux_has_session(name)) {
             tmux(&out, NULL, "display-message", "-p", "-t", target, "#{pane_id}", NULL);
-        else
-            tmux(&out, NULL, "new-session", "-d", "-s", name, "-c", d->c->p.dir, "-x", ws, "-y", hs,
-                 "-P", "-F", "#{pane_id}", NULL);
+        } else {
+            /* The shell acts on this grid whatever directory it starts in
+             * and whatever the tmux server's own environment says. */
+            sb_t dir = {0}, env = {0};
+            sb_addf(&dir, "NUQ_DIR=%s", d->c->p.dir);
+            sb_addf(&env, "NUQ_ENV=%s", *d->c->p.env ? d->c->p.env : "default");
+#ifdef _WIN32
+            /* psmux: only what an environment of its own cannot do without. */
+            if (!*d->c->p.env)
+                tmux(&out, NULL, "new-session", "-d", "-s", name, "-c", d->c->p.dir, "-x", ws, "-y", hs,
+                     "-P", "-F", "#{pane_id}", NULL);
+            else
+#endif
+                tmux(&out, NULL, "new-session", "-d", "-s", name, "-c", d->c->p.work, "-e", dir.p, "-e",
+                     env.p, "-x", ws, "-y", hs, "-P", "-F", "#{pane_id}", NULL);
+            sb_free(&dir);
+            sb_free(&env);
+        }
         if (out.p && out.p[0] == '%') {
             out.p[strcspn(out.p, "\n")] = '\0';
             snprintf(d->term_pane, sizeof d->term_pane, "%s", out.p);
@@ -1631,6 +1729,10 @@ static const char *const help_lines[] = {
     ":send N|name|all text   Send a message",
     ":spawn agent [args]     Start an agent",
     ":kill N|name            Stop an agent",
+    ":approve ID             Allow an agent's permission request",
+    ":deny ID [reason]       Refuse it",
+    ":env                    List this directory's environments",
+    ":env NAME               Open environment NAME (a separate grid; :env - is the default)",
     ":agents :files :term    Focus the agents, changed files or terminal",
     ":grid                  Show whole grid",
     ":nuke!                 Stop every agent",
@@ -1713,15 +1815,45 @@ static void draw_command_bar(const dash_t *d, int h, int w, uint64_t now)
     }
 }
 
+/* put(), with the text ending at the last of the w columns from x. */
+static void put_right(int y, int x, int w, dattr attr, const char *s)
+{
+    int cells = 0;
+    size_t len = strlen(s), used;
+    for (size_t i = 0; i < len; i += used) cells += char_cells(s + i, len - i, &used);
+    if (cells < w) {
+        x += w - cells;
+        w = cells;
+    }
+    put(y, x, w, attr, s);
+}
+
 static void draw(dash_t *d)
 {
     erase();
     d->term_screen_y = -1;
     int h = LINES, w = COLS;
     uint64_t now = now_ms();
+    if (!d->logo_t0) d->logo_t0 = now;
+    /* The header: the mark on the left with the text against the right edge,
+     * or three rows of text. */
+    int logo = logo_shown(d, h, w, now);
+    int top = logo ? logo_rows() : 3;
+    int tx = logo ? 1 + logo_cols() + LOGO_GAP : 1;
     const char *base = strrchr(d->c->p.dir, '/');
-    put(0, 1, 5, COLOR_PAIR(C_ACCENT) | A_BOLD, "nuq");
-    put(0, 8, w - 9, A_BOLD, base && base[1] ? base + 1 : d->c->p.dir);
+    const char *name = base && base[1] ? base + 1 : d->c->p.dir;
+    char titled[160];
+    if (*d->c->p.env) {
+        snprintf(titled, sizeof titled, "%s [%s]", name, d->c->p.env);
+        name = titled;
+    }
+    if (logo) {
+        draw_logo(d, 0, 1, now);
+        put_right(0, tx, w - tx - 1, A_BOLD, name);
+    } else {
+        put(0, 1, 5, COLOR_PAIR(C_ACCENT) | A_BOLD, "nuq");
+        put(0, 8, w - 9, A_BOLD, name);
+    }
 
     if (d->help) {
         draw_help(d, h, w);
@@ -1730,10 +1862,10 @@ static void draw(dash_t *d)
 
         if (!d->stats) {
             d->has_bottom = 0;
-            if (h >= 3) put(1, 1, w - 2, A_DIM, d->c->p.dir);
-            if (h >= 6) {
-                section(3, 0, w, "No grid running", 0);
-                put(4, 2, w - 3, 0, "Press : and enter spawn claude");
+            if (h >= 3) (logo ? put_right : put)(1, tx, w - tx - 1, A_DIM, d->c->p.work);
+            if (h >= top + 3) {
+                section(top, 0, w, "No grid running", 0);
+                put(top + 1, 2, w - 3, 0, "Press : and enter spawn claude");
             }
         } else if (h < DASH_MIN_HEIGHT || w < DASH_MIN_WIDTH) {
             d->has_bottom = 0;
@@ -1743,11 +1875,17 @@ static void draw(dash_t *d)
             int n = pane_agents(d, agents, 64);
             if (d->sel >= n) d->sel = n ? n - 1 : 0;
 
-            char git[64] = "";
+            /* Beside the mark there are rows to spare and few columns, so
+             * the git totals get a row of their own. */
+            void (*text)(int, int, int, dattr, const char *) = logo ? put_right : put;
+            char git[64] = "", queue[160];
+            int row = 2;
             if (d->is_git)
-                snprintf(git, sizeof git, "    Git +%ld -%ld", d->git_add, d->git_del);
-            putf(1, 1, w - 2, A_DIM, "Queue %.0f waiting / %.0f active%s",
-                 jnum(d->stats, "queued", 0), jnum(d->stats, "claimed", 0), git);
+                snprintf(git, sizeof git, "%sGit +%ld -%ld", logo ? "" : "    ", d->git_add, d->git_del);
+            snprintf(queue, sizeof queue, "Queue %.0f waiting / %.0f active%s",
+                     jnum(d->stats, "queued", 0), jnum(d->stats, "claimed", 0), logo ? "" : git);
+            text(1, tx, w - tx - 1, A_DIM, queue);
+            if (logo && git[0]) text(row++, tx, w - tx - 1, A_DIM, git);
 
             sb_t people = {0};
             const cJSON *a;
@@ -1757,7 +1895,7 @@ static void draw(dash_t *d)
                 sb_adds(&people, people.len ? ", " : "People  ");
                 sb_adds(&people, jstr(a, "name"));
             }
-            if (people.len) put(2, 1, w - 2, A_DIM, people.p);
+            if (people.len) text(row, tx, w - tx - 1, A_DIM, people.p);
             sb_free(&people);
 
             file_row *rows;
@@ -1772,22 +1910,22 @@ static void draw(dash_t *d)
                     files = (int)(nr > 6 ? 6 : nr) + 2;
                     if (files > h / 3) files = h / 3;
                 }
-                if (h - 3 - bar - files < 8) files = h - 3 - bar - 8;
+                if (h - top - bar - files < 8) files = h - top - bar - 8;
                 if (files < 2) files = 0;
             }
             /* What move_focus() goes by. A bottom panel that no longer fits
              * hands the focus back to the roster. */
             d->has_bottom = files > 0;
             if (d->focus == F_BOTTOM && !files) set_focus(d, F_AGENTS);
-            int body = h - 3 - bar - files;
-            draw_agents(d, agents, n, 3, body, w, now);
+            int body = h - top - bar - files;
+            draw_agents(d, agents, n, top, body, w, now);
             if (files) {
                 if (d->tab == TAB_TERM) {
-                    draw_tabs(d, 3 + body, w, nr);
-                    draw_term(d, 3 + body, files, w);
+                    draw_tabs(d, top + body, w, nr);
+                    draw_term(d, top + body, files, w);
                 } else {
-                    draw_files(d, rows, nr, 3 + body, files, w);
-                    draw_tabs(d, 3 + body, w, nr);
+                    draw_files(d, rows, nr, top + body, files, w);
+                    draw_tabs(d, top + body, w, nr);
                 }
             }
             free(rows);
@@ -1956,6 +2094,42 @@ static void takeover(dash_t *d, const cJSON *a)
     }
 }
 
+static void env_name(const char *name, void *arg)
+{
+    sb_t *out = arg;
+    if (valid_name(name)) sb_addf(out, "%s%s", out->len ? ", " : "", name);
+}
+
+/* :env with no name: which environments this directory has. */
+static void list_envs(dash_t *d)
+{
+    sb_t names = {0}, msg = {0};
+    nq_list_dir(d->c->p.envroot, env_name, &names);
+    sb_addf(&msg, "environments: (default)%s%s   here: %s   :env NAME opens one", names.len ? ", " : "",
+            names.p ? names.p : "", *d->c->p.env ? d->c->p.env : "(default)");
+    set_status(d, msg.p);
+    sb_free(&names);
+    sb_free(&msg);
+}
+
+/* A permission request nobody has answered yet is worth a line: the person
+ * may answer it here as well as the main agent. */
+static void announce_asks(dash_t *d)
+{
+    const cJSON *k, *newest = NULL;
+    cJSON_ArrayForEach(k, cJSON_GetObjectItemCaseSensitive(d->stats, "asks"))
+    {
+        if (jnum(k, "id", 0) > d->ask_seen) newest = k;
+    }
+    if (!newest) return;
+    d->ask_seen = jnum(newest, "id", 0);
+    const char *body = jstr(newest, "body");
+    char msg[256];
+    snprintf(msg, sizeof msg, "#%.0f %.*s   :approve %.0f / :deny %.0f", d->ask_seen,
+             (int)(body ? strcspn(body, "\n") : 0), body ? body : "", d->ask_seen, d->ask_seen);
+    set_status(d, msg);
+}
+
 /* Runs one ':' command. Returns 1 to quit the UI. */
 static int run_command(dash_t *d, char *line)
 {
@@ -1968,6 +2142,24 @@ static int run_command(dash_t *d, char *line)
         d->help = 1;
         d->help_top = 0;
         return 0;
+    }
+    if (!strcmp(cmd, "env") || !strcmp(cmd, "envs")) {
+        char *name = strtok_r(NULL, " \t", &save);
+        if (!name) {
+            list_envs(d);
+            return 0;
+        }
+        if (!strcmp(name, "-") || !strcmp(name, "default")) name = "default";
+        if (!valid_name(name) || name[0] == '.') {
+            set_status(d, "usage: :env NAME   (1-32 of A-Z a-z 0-9 _ . -; :env - is the default one)");
+            return 0;
+        }
+        if (!strcmp(name, *d->c->p.env ? d->c->p.env : "default")) {
+            set_status(d, "that is this environment");
+            return 0;
+        }
+        snprintf(d->next_env, sizeof d->next_env, "%s", name);
+        return 1;
     }
     if (!d->stats) {
         set_status(d, "no grid is running here; start an agent with :spawn claude");
@@ -2005,17 +2197,37 @@ static int run_command(dash_t *d, char *line)
             cJSON_Delete(cli_rpc(d->c, q, 2000));
             set_status(d, "stopped");
         }
+    } else if (!strcmp(cmd, "approve") || !strcmp(cmd, "deny")) {
+        char *id = strtok_r(NULL, " \t", &save);
+        char *why = save ? save + strspn(save, " \t") : NULL;
+        if (id && *id == '#') id++;
+        if (!id || !strtoull(id, NULL, 10)) {
+            set_status(d, "usage: :approve ID   or   :deny ID [reason]");
+            return 0;
+        }
+        cJSON *q = cli_req(cmd);
+        cJSON_AddStringToObject(q, "name", d->c->me);
+        cJSON_AddNumberToObject(q, "id", (double)strtoull(id, NULL, 10));
+        if (why && *why) cJSON_AddStringToObject(q, "note", why);
+        cJSON *r = cli_rpc(d->c, q, 2000);
+        char msg[512];
+        if (r && jbool(r, "ok"))
+            snprintf(msg, sizeof msg, "request #%s of %s %s", id, jstr(r, "from") ? jstr(r, "from") : "?",
+                     !strcmp(cmd, "approve") ? "approved" : "refused");
+        else
+            snprintf(msg, sizeof msg, "%s", r && jstr(r, "error") ? jstr(r, "error") : "no broker");
+        set_status(d, msg);
+        cJSON_Delete(r);
+        d->t_stats = 0;
     } else if (!strcmp(cmd, "spawn") || !strcmp(cmd, "new")) {
         if (!rest || !*rest) {
-            set_status(d, "usage: :spawn agent [args]   e.g. :spawn codex --sandbox workspace-write");
+            set_status(d, "usage: :spawn agent [args]   e.g. :spawn codex --search");
             return 0;
         }
         char self[PATH_MAX];
         if (self_exe(self, sizeof self) < 0) return 0;
         av_t av = {0};
-        av_add(&av, self);
-        av_add(&av, "-C");
-        av_add(&av, d->c->p.dir);
+        paths_self_args(&d->c->p, self, &av);
         av_add(&av, "-d");
         for (char *w = strtok_r(NULL, " \t", &save); w; w = strtok_r(NULL, " \t", &save)) av_add(&av, w);
         sb_t out = {0};
@@ -2099,6 +2311,7 @@ int cmd_dash(nq_ctx *c, int argc, char **argv)
         uint64_t now = now_ms();
         if (now - d.t_stats >= 1000) {
             fetch_stats(&d);
+            if (d.stats) announce_asks(&d);
             dirty = 1;
         }
         if (d.stats && now - d.t_panes >= 2000) fetch_panes(&d);
@@ -2107,7 +2320,7 @@ int cmd_dash(nq_ctx *c, int argc, char **argv)
         int fast = typing(&d);
         if (!d.help && d.tab == TAB_TERM && now - d.t_term >= (uint64_t)(fast ? 60 : REFRESH_MS))
             dirty |= fetch_term(&d);
-        if (dirty || last_draw < d.animate_until || now - last_draw >= 1000) {
+        if (dirty || last_draw < d.animate_until || logo_pending(&d, last_draw) || now - last_draw >= 1000) {
             draw(&d);
             last_draw = now;
             dirty = 0;
@@ -2116,13 +2329,14 @@ int cmd_dash(nq_ctx *c, int argc, char **argv)
 #ifdef _WIN32
         /* Console input and the SUB socket cannot be waited on together:
          * wait briefly for a key, then drain the socket without blocking. */
-        timeout(fast ? 60 : 100);
+        timeout(logo_animating(&d, now) ? LOGO_FRAME_MS : fast ? 60 : 100);
         int key = getch();
         nodelay(stdscr, TRUE);
         if (key != ERR) ungetch(key);
 #else
         struct pollfd pfd[2] = {{STDIN_FILENO, POLLIN, 0}, {d.subfd, POLLIN, 0}};
-        poll(pfd, d.subfd >= 0 ? 2 : 1, fast ? 60 : now < d.animate_until ? 90 : REFRESH_MS);
+        poll(pfd, d.subfd >= 0 ? 2 : 1,
+             logo_animating(&d, now) ? LOGO_FRAME_MS : fast ? 60 : now < d.animate_until ? 90 : REFRESH_MS);
 #endif
         /* Refresh the roster before drawing again, so input in this frame
          * still targets the pane already on screen. */
@@ -2286,5 +2500,20 @@ int cmd_dash(nq_ctx *c, int argc, char **argv)
     sb_free(&d.term.text);
     cJSON_Delete(d.git);
     free(d.panes);
+    if (d.next_env[0]) {
+        /* :env NAME. Everything here belongs to one grid, so the UI for
+         * another one is a fresh start of nuq. */
+        char self[PATH_MAX];
+        if (self_exe(self, sizeof self) < 0) die("cannot locate the nuq executable");
+        const char *argv_env[] = {self, "-C", c->p.dir, "-e", d.next_env, NULL};
+#ifdef _WIN32
+        int rc = nq_spawn_wait(argv_env);
+        if (rc < 0) die("cannot run %s", self);
+        return rc;
+#else
+        execv(self, (char *const *)argv_env);
+        die("cannot run %s: %s", self, strerror(errno));
+#endif
+    }
     return 0;
 }
